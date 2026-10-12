@@ -1,19 +1,62 @@
+
 import { createServer } from "http";
-import { Server } from "socket.io";
 import mongoose from "mongoose";
 import { jwtVerify } from "jose";
+import { Server } from "socket.io";
 import webpush from "web-push";
 
 /* =======================================================
-   SERVER CONFIG
+   CONFIGURATION
 ======================================================= */
 
-const hostname =
-  process.env.HOST || "0.0.0.0";
+const PORT = Number(process.env.PORT) || 10000;
 
-const port =
-  Number(process.env.PORT) || 3000;
+const allowedOrigins = new Set(
+  [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    process.env.CLIENT_URL,
+    ...(process.env.CLIENT_URLS || "")
+      .split(",")
+      .map((origin) => origin.trim()),
+  ].filter(Boolean),
+);
 
+function isAllowedOrigin(origin) {
+  return !origin || allowedOrigins.has(origin);
+}
+
+/* =======================================================
+   WEB PUSH
+======================================================= */
+
+let webPushEnabled = false;
+
+const vapidSubject = process.env.VAPID_SUBJECT;
+const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
+const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
+
+if (vapidSubject && vapidPublicKey && vapidPrivateKey) {
+  try {
+    webpush.setVapidDetails(
+      vapidSubject,
+      vapidPublicKey,
+      vapidPrivateKey,
+    );
+
+    webPushEnabled = true;
+    console.log("Web Push: enabled");
+  } catch (error) {
+    console.error(
+      "Web Push configuration error:",
+      error?.message || error,
+    );
+  }
+} else {
+  console.warn(
+    "Web Push disabled: VAPID environment variables are missing.",
+  );
+}
 
 /* =======================================================
    MONGODB
@@ -23,362 +66,219 @@ async function connectDB() {
   const uri = process.env.MONGODB_URI;
 
   if (!uri) {
-    throw new Error(
-      "MONGODB_URI is not defined",
-    );
+    throw new Error("MONGODB_URI is not defined");
   }
 
-  if (
-    mongoose.connection.readyState === 1
-  ) {
+  if (mongoose.connection.readyState === 1) {
     return;
   }
 
   await mongoose.connect(uri);
-
-  console.log(
-    "MongoDB connected",
-  );
+  console.log("MongoDB connected");
 }
 
-
 /* =======================================================
-   WEB PUSH
+   SCHEMAS AND MODELS
 ======================================================= */
 
-let webPushEnabled = false;
-
-const vapidSubject =
-  process.env.VAPID_SUBJECT;
-
-const vapidPublicKey =
-  process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
-
-const vapidPrivateKey =
-  process.env.VAPID_PRIVATE_KEY;
-
-if (
-  vapidSubject &&
-  vapidPublicKey &&
-  vapidPrivateKey
-) {
-  try {
-    webpush.setVapidDetails(
-      vapidSubject,
-      vapidPublicKey,
-      vapidPrivateKey,
-    );
-
-    webPushEnabled = true;
-
-    console.log(
-      "Web Push: enabled",
-    );
-  } catch (error) {
-    console.error(
-      "Web Push configuration error:",
-      error,
-    );
-  }
-} else {
-  console.warn(
-    "Web Push: disabled because VAPID environment variables are missing.",
-  );
-}
-
-
-/* =======================================================
-   SCHEMAS
-======================================================= */
-
-
-/* =======================================================
-   USER SCHEMA
-=======================================================
-
-   Uses the existing "users" collection.
-
-   Only firstName and lastName are required
-   by the Socket.IO server.
-======================================================= */
-
-const UserSchema =
-  new mongoose.Schema(
-    {
-      firstName: {
-        type: String,
-      },
-
-      lastName: {
-        type: String,
-      },
-    },
-    {
-      collection: "users",
-    },
-  );
-
+const UserSchema = new mongoose.Schema(
+  {
+    firstName: String,
+    lastName: String,
+  },
+  {
+    collection: "users",
+    strict: false,
+  },
+);
 
 const User =
   mongoose.models.User ||
-  mongoose.model(
-    "User",
-    UserSchema,
-  );
+  mongoose.model("User", UserSchema);
 
-
-/* =======================================================
-   CONVERSATION SCHEMA
-======================================================= */
-
-const ConversationSchema =
-  new mongoose.Schema(
-    {
-      participants: [
-        {
-          type:
-            mongoose.Schema.Types.ObjectId,
-
-          ref: "User",
-
-          required: true,
-        },
-      ],
-
-      conversationKey: {
-        type: String,
-        index: true,
-      },
-
-      lastMessage: {
-        type: String,
-        default: "",
-      },
-
-      lastMessageAt: {
-        type: Date,
-        default: Date.now,
-      },
-    },
-    {
-      timestamps: true,
-    },
-  );
-
-
-/* =======================================================
-   MESSAGE SCHEMA
-======================================================= */
-
-const MessageSchema =
-  new mongoose.Schema(
-    {
-      conversationId: {
-        type:
-          mongoose.Schema.Types.ObjectId,
-
-        ref: "Conversation",
-
-        required: true,
-
-        index: true,
-      },
-
-      senderId: {
-        type:
-          mongoose.Schema.Types.ObjectId,
-
+const ConversationSchema = new mongoose.Schema(
+  {
+    participants: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
         ref: "User",
-
         required: true,
       },
+    ],
 
-      receiverId: {
-        type:
-          mongoose.Schema.Types.ObjectId,
+    conversationKey: {
+      type: String,
+      index: true,
+    },
 
+    lastMessage: {
+      type: String,
+      default: "",
+    },
+
+    lastMessageAt: {
+      type: Date,
+      default: Date.now,
+    },
+
+    deletedFor: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
         ref: "User",
-
-        required: true,
       },
-
-      text: {
-        type: String,
-
-        required: true,
-
-        trim: true,
-
-        maxlength: 2000,
-      },
-
-      read: {
-        type: Boolean,
-
-        default: false,
-      },
-    },
-    {
-      timestamps: true,
-    },
-  );
-
-
-/* =======================================================
-   PUSH SUBSCRIPTION SCHEMA
-======================================================= */
-
-const PushSubscriptionSchema =
-  new mongoose.Schema(
-    {
-      userId: {
-        type: String,
-
-        required: true,
-
-        index: true,
-      },
-
-      endpoint: {
-        type: String,
-
-        required: true,
-
-        unique: true,
-      },
-
-      keys: {
-        p256dh: {
-          type: String,
-
-          required: true,
-        },
-
-        auth: {
-          type: String,
-
-          required: true,
-        },
-      },
-    },
-    {
-      timestamps: true,
-    },
-  );
-
-
-/* =======================================================
-   MODELS
-======================================================= */
+    ],
+  },
+  {
+    timestamps: true,
+    strict: false,
+  },
+);
 
 const Conversation =
   mongoose.models.Conversation ||
-  mongoose.model(
-    "Conversation",
-    ConversationSchema,
-  );
+  mongoose.model("Conversation", ConversationSchema);
 
+const MessageSchema = new mongoose.Schema(
+  {
+    conversationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Conversation",
+      required: true,
+      index: true,
+    },
+
+    senderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+
+    receiverId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+
+    text: {
+      type: String,
+      required: true,
+      trim: true,
+      maxlength: 2000,
+    },
+
+    read: {
+      type: Boolean,
+      default: false,
+    },
+  },
+  {
+    timestamps: true,
+    strict: false,
+  },
+);
 
 const Message =
   mongoose.models.Message ||
-  mongoose.model(
-    "Message",
-    MessageSchema,
-  );
+  mongoose.model("Message", MessageSchema);
 
+const PushSubscriptionSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: String,
+      required: true,
+      index: true,
+    },
+
+    endpoint: {
+      type: String,
+      required: true,
+      unique: true,
+    },
+
+    keys: {
+      p256dh: {
+        type: String,
+        required: true,
+      },
+
+      auth: {
+        type: String,
+        required: true,
+      },
+    },
+  },
+  {
+    timestamps: true,
+    strict: false,
+  },
+);
 
 const PushSubscription =
   mongoose.models.PushSubscription ||
-  mongoose.model(
-    "PushSubscription",
-    PushSubscriptionSchema,
-  );
-
+  mongoose.model("PushSubscription", PushSubscriptionSchema);
 
 /* =======================================================
    HELPERS
 ======================================================= */
 
-function createConversationKey(
-  userA,
-  userB,
-) {
-  return [
-    String(userA),
-    String(userB),
-  ]
-    .sort()
-    .join("_");
+function parseCookies(cookieHeader = "") {
+  const cookies = {};
+
+  for (const part of cookieHeader.split(";")) {
+    const index = part.indexOf("=");
+
+    if (index === -1) continue;
+
+    const key = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+
+    try {
+      cookies[key] = decodeURIComponent(value);
+    } catch {
+      cookies[key] = value;
+    }
+  }
+
+  return cookies;
 }
 
+async function verifyAuthToken(token) {
+  if (!token) return null;
 
-/* =======================================================
-   VERIFY AUTH TOKEN
-=======================================================
+  const secret = process.env.AUTH_SECRET;
 
-   IMPORTANT:
+  if (!secret) {
+    console.error("AUTH_SECRET is missing");
+    return null;
+  }
 
-   Render does NOT read the Vercel authentication
-   cookie.
-
-   Vercel creates a short-lived socket token
-   through:
-
-   /api/auth/socket-token
-
-   The client then sends that token through:
-
-   socket.handshake.auth.token
-======================================================= */
-
-async function verifyAuthToken(
-  token,
-) {
   try {
-    if (!token) {
-      return null;
-    }
+    const secretKey = new TextEncoder().encode(secret);
 
-    const secret =
-      process.env.AUTH_SECRET;
-
-    if (!secret) {
-      console.error(
-        "AUTH_SECRET missing",
-      );
-
-      return null;
-    }
-
-    const secretKey =
-      new TextEncoder().encode(
-        secret,
-      );
-
-    const { payload } =
-      await jwtVerify(
-        token,
-        secretKey,
-        {
-          algorithms: ["HS256"],
-        },
-      );
+    const { payload } = await jwtVerify(token, secretKey, {
+      algorithms: ["HS256"],
+    });
 
     if (
-      typeof payload.userId !==
-        "string" ||
-      !payload.userId
+      typeof payload.userId !== "string" ||
+      !mongoose.isValidObjectId(payload.userId)
+    ) {
+      return null;
+    }
+
+    if (
+      payload.tokenType !== undefined &&
+      payload.tokenType !== "socket"
     ) {
       return null;
     }
 
     return {
-      userId:
-        payload.userId,
+      userId: payload.userId,
     };
   } catch (error) {
     console.error(
-      "Socket JWT error:",
+      "Socket JWT verification failed:",
       error?.message || error,
     );
 
@@ -386,1266 +286,569 @@ async function verifyAuthToken(
   }
 }
 
-
-/* =======================================================
-   OBJECT ID VALIDATION
-======================================================= */
-
-function isValidObjectId(id) {
-  return mongoose.isValidObjectId(
-    id,
+function validObjectId(id) {
+  return (
+    typeof id === "string" &&
+    mongoose.isValidObjectId(id)
   );
 }
 
+function safeAck(callback, result) {
+  if (typeof callback === "function") {
+    callback(result);
+  }
+}
 
-/* =======================================================
-   GET SENDER NAME
-======================================================= */
-
-async function getSenderName(
-  userId,
-) {
+async function getSenderName(userId) {
   try {
-    const user =
-      await User.findById(
-        userId,
-      )
-        .select(
-          "firstName lastName",
-        )
-        .lean();
+    const user = await User.findById(userId)
+      .select("firstName lastName")
+      .lean();
 
-    if (!user) {
-      return "Someone";
-    }
+    if (!user) return "Someone";
 
     const firstName =
-      typeof user.firstName ===
-      "string"
+      typeof user.firstName === "string"
         ? user.firstName.trim()
         : "";
 
     const lastName =
-      typeof user.lastName ===
-      "string"
+      typeof user.lastName === "string"
         ? user.lastName.trim()
         : "";
 
-    const fullName =
-      `${firstName} ${lastName}`.trim();
-
-    return (
-      fullName ||
-      "Someone"
-    );
+    return `${firstName} ${lastName}`.trim() || "Someone";
   } catch (error) {
     console.error(
       "GET_SENDER_NAME_ERROR:",
-      error,
+      error?.message || error,
     );
 
     return "Someone";
   }
 }
 
-
 /* =======================================================
    WEB PUSH HELPER
 ======================================================= */
 
-async function sendPushNotificationToUser(
-  userId,
-  payload,
-) {
-  if (!webPushEnabled) {
-    return;
-  }
+async function sendPushNotificationToUser(userId, payload) {
+  if (!webPushEnabled) return;
 
   try {
-    const subscriptions =
-      await PushSubscription.find({
-        userId: String(userId),
-      }).lean();
+    const subscriptions = await PushSubscription.find({
+      userId: String(userId),
+    }).lean();
 
-    if (
-      !subscriptions.length
-    ) {
-      return;
-    }
-
-    const results =
-      await Promise.allSettled(
-        subscriptions.map(
-          async (subscription) => {
-            const pushSubscription = {
-              endpoint:
-                subscription.endpoint,
-
+    await Promise.allSettled(
+      subscriptions.map(async (subscription) => {
+        try {
+          await webpush.sendNotification(
+            {
+              endpoint: subscription.endpoint,
               keys: {
-                p256dh:
-                  subscription
-                    .keys
-                    .p256dh,
-
-                auth:
-                  subscription
-                    .keys
-                    .auth,
+                p256dh: subscription.keys.p256dh,
+                auth: subscription.keys.auth,
               },
-            };
-
-            try {
-              await webpush.sendNotification(
-                pushSubscription,
-                JSON.stringify(
-                  payload,
-                ),
-                {
-                  TTL: 60 * 60,
-
-                  urgency: "high",
-                },
-              );
-
-              console.log(
-                "Push notification sent:",
-                {
-                  userId:
-                    String(
-                      userId,
-                    ),
-
-                  endpoint:
-                    subscription.endpoint,
-                },
-              );
-            } catch (error) {
-              const statusCode =
-                error?.statusCode;
-
-              /*
-               * 404 / 410 means the
-               * subscription is no longer valid.
-               */
-
-              if (
-                statusCode === 404 ||
-                statusCode === 410
-              ) {
-                await PushSubscription.deleteOne(
-                  {
-                    _id:
-                      subscription._id,
-                  },
-                );
-
-                console.log(
-                  "Removed expired push subscription:",
-                  subscription.endpoint,
-                );
-              }
-
-              throw error;
-            }
-          },
-        ),
-      );
-
-    for (
-      const result of results
-    ) {
-      if (
-        result.status ===
-        "rejected"
-      ) {
-        console.error(
-          "Push send failed:",
-          result.reason,
-        );
-      }
-    }
+            },
+            JSON.stringify(payload),
+            {
+              TTL: 3600,
+              urgency: "high",
+            },
+          );
+        } catch (error) {
+          if (
+            error?.statusCode === 404 ||
+            error?.statusCode === 410
+          ) {
+            await PushSubscription.deleteOne({
+              _id: subscription._id,
+            });
+          } else {
+            console.error(
+              "Push send failed:",
+              error?.message || error,
+            );
+          }
+        }
+      }),
+    );
   } catch (error) {
-    /*
-     * Push failure must NEVER break
-     * normal messaging.
-     */
-
     console.error(
       "WEB_PUSH_SEND_ERROR:",
-      error,
+      error?.message || error,
     );
   }
 }
 
-
 /* =======================================================
-   HTTP SERVER
+   HTTP SERVER AND HEALTH CHECK
 ======================================================= */
 
-const httpServer =
-  createServer();
+const httpServer = createServer((req, res) => {
+  const pathname = new URL(
+    req.url || "/",
+    "http://localhost",
+  ).pathname;
 
+  if (req.method === "GET" && pathname === "/health") {
+    const healthy = mongoose.connection.readyState === 1;
 
-/* =======================================================
-   HEALTH CHECK
-=======================================================
+    res.writeHead(healthy ? 200 : 503, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
 
-   Render can use:
-
-   /health
-
-   to verify that the service is alive.
-======================================================= */
-
-httpServer.on(
-  "request",
-  (req, res) => {
-    if (
-      req.url === "/health"
-    ) {
-      res.writeHead(
-        200,
-        {
-          "Content-Type":
-            "application/json",
-        },
-      );
-
-      res.end(
-        JSON.stringify({
-          success: true,
-
-          service:
-            "matrimonial-socket",
-
-          socket:
-            "online",
-        }),
-      );
-    }
-  },
-);
-
-
-/* =======================================================
-   SOCKET CORS
-=======================================================
-
-   CLIENT_URL can contain multiple URLs:
-
-   CLIENT_URL=https://website1.com,https://website2.com
-
-   Local development is also allowed.
-======================================================= */
-
-const allowedOrigins = [
-  "http://localhost:3000",
-
-  "http://127.0.0.1:3000",
-
-  ...(process.env.CLIENT_URL || "")
-    .split(",")
-    .map(
-      (url) =>
-        url.trim(),
-    )
-    .filter(Boolean),
-];
-
-
-console.log(
-  "Socket allowed origins:",
-  allowedOrigins,
-);
-
-
-/* =======================================================
-   SOCKET.IO
-======================================================= */
-
-const io =
-  new Server(
-    httpServer,
-    {
-      path:
-        "/socket.io",
-
-      cors: {
-        origin: (
-          origin,
-          callback,
-        ) => {
-          /*
-           * Requests without an Origin header
-           * are allowed.
-           */
-
-          if (!origin) {
-            return callback(
-              null,
-              true,
-            );
-          }
-
-          if (
-            allowedOrigins.includes(
-              origin,
-            )
-          ) {
-            return callback(
-              null,
-              true,
-            );
-          }
-
-          console.error(
-            "Socket CORS rejected origin:",
-            origin,
-          );
-
-          return callback(
-            new Error(
-              "Not allowed by Socket.IO CORS",
-            ),
-            false,
-          );
-        },
-
-        credentials: true,
-      },
-
-      transports: [
-        "websocket",
-        "polling",
-      ],
-
-      pingTimeout: 20000,
-
-      pingInterval: 25000,
-    },
-  );
-
-
-/* =======================================================
-   SOCKET ENGINE CONNECTION ERRORS
-======================================================= */
-
-io.engine.on(
-  "connection_error",
-  (error) => {
-    console.error(
-      "Socket.IO connection error:",
-      {
-        message:
-          error.message,
-
-        code:
-          error.code,
-
-        context:
-          error.context,
-      },
+    res.end(
+      JSON.stringify({
+        success: healthy,
+        service: "matrimoni-socket",
+        database: healthy ? "connected" : "disconnected",
+      }),
     );
-  },
-);
 
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "text/plain; charset=utf-8",
+  });
+
+  res.end("Matrimonial Socket.IO server is running");
+});
+
+/* =======================================================
+   SOCKET.IO SERVER
+======================================================= */
+
+const io = new Server(httpServer, {
+  path: "/socket.io",
+
+  cors: {
+    origin(origin, callback) {
+      if (isAllowedOrigin(origin)) {
+        callback(null, true);
+      } else {
+        console.warn("Socket CORS rejected origin:", origin);
+        callback(new Error("Origin not allowed by Socket.IO CORS"));
+      }
+    },
+
+    credentials: true,
+  },
+
+  transports: ["websocket", "polling"],
+  pingTimeout: 20000,
+  pingInterval: 25000,
+});
 
 /* =======================================================
    SOCKET AUTHENTICATION
-=======================================================
-
-   IMPORTANT:
-
-   Only socket auth token is used.
-
-   Client:
-
-   io(SOCKET_URL, {
-     auth: {
-       token: socketToken,
-     }
-   });
-
-   The Vercel matrimonial_session cookie
-   is NEVER required by Render.
 ======================================================= */
 
-io.use(
-  async (
-    socket,
-    next,
-  ) => {
-    try {
-      const token =
-        socket.handshake
-          .auth?.token;
+io.use(async (socket, next) => {
+  try {
+    const socketToken = socket.handshake.auth?.token;
 
-      if (!token) {
-        console.error(
-          "Socket: authentication token missing",
-        );
+    const cookies = parseCookies(
+      socket.handshake.headers.cookie || "",
+    );
 
-        return next(
-          new Error(
-            "Unauthorized",
-          ),
-        );
-      }
+    const cookieToken = cookies.matrimonial_session;
+    const token = socketToken || cookieToken;
 
-      const session =
-        await verifyAuthToken(
-          token,
-        );
-
-      if (!session) {
-        console.error(
-          "Socket: invalid authentication token",
-        );
-
-        return next(
-          new Error(
-            "Unauthorized",
-          ),
-        );
-      }
-
-      socket.userId =
-        String(
-          session.userId,
-        );
-
-      console.log(
-        "Socket authentication successful:",
-        {
-          socketId:
-            socket.id,
-
-          userId:
-            socket.userId,
-        },
-      );
-
-      next();
-    } catch (error) {
-      console.error(
-        "Socket middleware error:",
-        error,
-      );
-
-      next(
-        new Error(
-          "Socket authentication failed",
-        ),
-      );
+    if (!token) {
+      return next(new Error("Unauthorized"));
     }
-  },
-);
 
+    const session = await verifyAuthToken(token);
+
+    if (!session?.userId) {
+      return next(new Error("Unauthorized"));
+    }
+
+    socket.userId = String(session.userId);
+
+    next();
+  } catch (error) {
+    console.error(
+      "Socket authentication error:",
+      error?.message || error,
+    );
+
+    next(new Error("Socket authentication failed"));
+  }
+});
 
 /* =======================================================
    ONLINE USERS
 ======================================================= */
 
-const onlineUsers =
-  new Map();
-
+const onlineUsers = new Map();
 
 /* =======================================================
-   SOCKET CONNECTION
+   SOCKET EVENTS
 ======================================================= */
 
-io.on(
-  "connection",
-  (socket) => {
-    const userId =
-      String(
-        socket.userId,
+io.on("connection", (socket) => {
+  const userId = String(socket.userId);
+
+  console.log(
+    "Socket connected:",
+    socket.id,
+    "user:",
+    userId,
+  );
+
+  if (!onlineUsers.has(userId)) {
+    onlineUsers.set(userId, new Set());
+  }
+
+  onlineUsers.get(userId).add(socket.id);
+  socket.join(`user:${userId}`);
+
+  io.emit("presence:update", {
+    userId,
+    online: true,
+  });
+
+  /* =====================================================
+     JOIN CONVERSATION
+  ===================================================== */
+
+  socket.on("conversation:join", async (payload) => {
+    try {
+      const conversationId = payload?.conversationId;
+
+      if (!validObjectId(conversationId)) return;
+
+      const conversation = await Conversation.findOne({
+        _id: conversationId,
+        participants: userId,
+      }).lean();
+
+      if (!conversation) {
+        console.warn(
+          "Unauthorized conversation join:",
+          userId,
+          conversationId,
+        );
+
+        return;
+      }
+
+      socket.join(`conversation:${conversationId}`);
+    } catch (error) {
+      console.error(
+        "conversation:join error:",
+        error?.message || error,
+      );
+    }
+  });
+
+  /* =====================================================
+     LEAVE CONVERSATION
+  ===================================================== */
+
+  socket.on("conversation:leave", async (payload) => {
+    try {
+      const conversationId = payload?.conversationId;
+
+      if (!validObjectId(conversationId)) return;
+
+      const conversation = await Conversation.exists({
+        _id: conversationId,
+        participants: userId,
+      });
+
+      if (conversation) {
+        socket.leave(`conversation:${conversationId}`);
+      }
+    } catch (error) {
+      console.error(
+        "conversation:leave error:",
+        error?.message || error,
+      );
+    }
+  });
+
+  /* =====================================================
+     SEND MESSAGE
+  ===================================================== */
+
+  socket.on("message:send", async (payload, callback) => {
+    try {
+      const conversationId = payload?.conversationId;
+
+      const text =
+        typeof payload?.text === "string"
+          ? payload.text.trim()
+          : "";
+
+      if (!validObjectId(conversationId)) {
+        safeAck(callback, {
+          success: false,
+          message: "Invalid conversation ID",
+        });
+
+        return;
+      }
+
+      if (!text || text.length > 2000) {
+        safeAck(callback, {
+          success: false,
+          message: text
+            ? "Message cannot exceed 2000 characters"
+            : "Message text is required",
+        });
+
+        return;
+      }
+
+      const conversation = await Conversation.findOne({
+        _id: conversationId,
+        participants: userId,
+      });
+
+      if (!conversation) {
+        safeAck(callback, {
+          success: false,
+          message: "Conversation not found",
+        });
+
+        return;
+      }
+
+      const receiverId = conversation.participants.find(
+        (participantId) => String(participantId) !== userId,
       );
 
+      if (!receiverId) {
+        safeAck(callback, {
+          success: false,
+          message: "Receiver not found",
+        });
+
+        return;
+      }
+
+      const receiverUserId = String(receiverId);
+      const senderName = await getSenderName(userId);
+
+      const message = await Message.create({
+        conversationId: conversation._id,
+        senderId: new mongoose.Types.ObjectId(userId),
+        receiverId,
+        text,
+        read: false,
+      });
+
+      await Conversation.findByIdAndUpdate(
+        conversation._id,
+        {
+          $set: {
+            lastMessage: text,
+            lastMessageAt: message.createdAt,
+          },
+        },
+      );
+
+      const messagePayload = {
+        conversationId: String(conversation._id),
+
+        message: {
+          id: String(message._id),
+          _id: String(message._id),
+          conversationId: String(message.conversationId),
+          senderId: String(message.senderId),
+          receiverId: String(message.receiverId),
+          text: message.text,
+          read: message.read,
+          createdAt: message.createdAt?.toISOString(),
+          updatedAt: message.updatedAt?.toISOString(),
+        },
+      };
+
+      io.to(`user:${userId}`).emit(
+        "message:new",
+        messagePayload,
+      );
+
+      io.to(`user:${receiverUserId}`).emit(
+        "message:new",
+        messagePayload,
+      );
+
+      const receiverSockets = onlineUsers.get(receiverUserId);
+      const receiverIsOnline = Boolean(receiverSockets?.size);
+
+      if (!receiverIsOnline) {
+        await sendPushNotificationToUser(receiverUserId, {
+          title: `${senderName} sent you a message`,
+
+          body:
+            text.length > 100
+              ? `${text.slice(0, 100)}...`
+              : text,
+
+          senderName,
+          icon: "/icons/icon-192.png",
+          badge: "/icons/icon-192.png",
+          url: `/messages?profile=${encodeURIComponent(userId)}`,
+          conversationId: String(conversation._id),
+          senderId: userId,
+          tag: `message-${String(message._id)}`,
+        });
+      }
+
+      safeAck(callback, {
+        success: true,
+        message: "Message sent",
+        messageId: String(message._id),
+      });
+
+      console.log("Message sent:", {
+        conversationId: String(conversation._id),
+        senderId: userId,
+        receiverId: receiverUserId,
+        pushEnabled: webPushEnabled,
+        receiverOnline: receiverIsOnline,
+      });
+    } catch (error) {
+      console.error(
+        "message:send error:",
+        error?.message || error,
+      );
+
+      safeAck(callback, {
+        success: false,
+        message: "Unable to send message",
+      });
+    }
+  });
+
+  /* =====================================================
+     MESSAGE READ RECEIPTS
+  ===================================================== */
+
+  socket.on("message:read", async (payload, callback) => {
+    try {
+      const conversationId = payload?.conversationId;
+
+      if (!validObjectId(conversationId)) {
+        safeAck(callback, {
+          success: false,
+          message: "Invalid conversation ID",
+        });
+
+        return;
+      }
+
+      const conversation = await Conversation.findOne({
+        _id: conversationId,
+        participants: userId,
+      }).lean();
+
+      if (!conversation) {
+        safeAck(callback, {
+          success: false,
+          message: "Conversation not found",
+        });
+
+        return;
+      }
+
+      const unreadMessages = await Message.find({
+        conversationId,
+        receiverId: userId,
+        read: false,
+      })
+        .select("_id senderId")
+        .lean();
+
+      if (!unreadMessages.length) {
+        safeAck(callback, {
+          success: true,
+          messageIds: [],
+        });
+
+        return;
+      }
+
+      const unreadIds = unreadMessages.map(
+        (message) => message._id,
+      );
+
+      await Message.updateMany(
+        {
+          _id: { $in: unreadIds },
+          receiverId: userId,
+          read: false,
+        },
+        {
+          $set: { read: true },
+        },
+      );
+
+      for (const message of unreadMessages) {
+        io.to(`user:${String(message.senderId)}`).emit(
+          "message:read",
+          {
+            conversationId: String(conversationId),
+            messageId: String(message._id),
+            read: true,
+          },
+        );
+      }
+
+      safeAck(callback, {
+        success: true,
+        messageIds: unreadIds.map(String),
+      });
+    } catch (error) {
+      console.error(
+        "message:read error:",
+        error?.message || error,
+      );
+
+      safeAck(callback, {
+        success: false,
+        message: "Unable to mark messages as read",
+      });
+    }
+  });
+
+  /* =====================================================
+     DISCONNECT AND PRESENCE
+  ===================================================== */
+
+  socket.on("disconnect", (reason) => {
     console.log(
-      "Socket connected:",
+      "Socket disconnected:",
       socket.id,
       "user:",
       userId,
+      "reason:",
+      reason,
     );
 
+    const userSockets = onlineUsers.get(userId);
 
-    /* ===================================================
-       ADD USER SOCKET
-    =================================================== */
+    if (userSockets) {
+      userSockets.delete(socket.id);
 
-    if (
-      !onlineUsers.has(userId)
-    ) {
-      onlineUsers.set(
-        userId,
-        new Set(),
-      );
-    }
+      if (userSockets.size === 0) {
+        onlineUsers.delete(userId);
 
-    onlineUsers
-      .get(userId)
-      .add(socket.id);
-
-
-    /* ===================================================
-       PERSONAL USER ROOM
-    =================================================== */
-
-    socket.join(
-      `user:${userId}`,
-    );
-
-
-    /* ===================================================
-       PRESENCE
-    =================================================== */
-
-    io.emit(
-      "presence:update",
-      {
-        userId,
-
-        online: true,
-      },
-    );
-
-
-    /* ===================================================
-       JOIN CONVERSATION
-    =================================================== */
-
-    socket.on(
-      "conversation:join",
-      async (payload) => {
-        try {
-          const conversationId =
-            payload?.conversationId;
-
-          if (
-            !conversationId ||
-            !isValidObjectId(
-              conversationId,
-            )
-          ) {
-            return;
-          }
-
-          const conversation =
-            await Conversation.findOne(
-              {
-                _id:
-                  conversationId,
-
-                participants:
-                  userId,
-              },
-            ).lean();
-
-          if (!conversation) {
-            console.warn(
-              "Unauthorized conversation join:",
-              userId,
-              conversationId,
-            );
-
-            return;
-          }
-
-          socket.join(
-            `conversation:${conversationId}`,
-          );
-
-          console.log(
-            `User ${userId} joined conversation ${conversationId}`,
-          );
-        } catch (error) {
-          console.error(
-            "conversation:join error:",
-            error,
-          );
-        }
-      },
-    );
-
-
-    /* ===================================================
-       LEAVE CONVERSATION
-    =================================================== */
-
-    socket.on(
-      "conversation:leave",
-      (payload) => {
-        const conversationId =
-          payload?.conversationId;
-
-        if (!conversationId) {
-          return;
-        }
-
-        socket.leave(
-          `conversation:${conversationId}`,
-        );
-
-        console.log(
-          `User ${userId} left conversation ${conversationId}`,
-        );
-      },
-    );
-
-
-    /* ===================================================
-       SEND MESSAGE
-    =================================================== */
-
-    socket.on(
-      "message:send",
-      async (
-        payload,
-        callback,
-      ) => {
-        try {
-          const conversationId =
-            payload?.conversationId;
-
-          const text =
-            typeof payload?.text ===
-            "string"
-              ? payload.text.trim()
-              : "";
-
-
-          /* =============================================
-             VALIDATE CONVERSATION
-          ============================================= */
-
-          if (!conversationId) {
-            callback?.({
-              success: false,
-
-              message:
-                "Conversation ID is required",
-            });
-
-            return;
-          }
-
-          if (
-            !isValidObjectId(
-              conversationId,
-            )
-          ) {
-            callback?.({
-              success: false,
-
-              message:
-                "Invalid conversation ID",
-            });
-
-            return;
-          }
-
-
-          /* =============================================
-             VALIDATE MESSAGE
-          ============================================= */
-
-          if (!text) {
-            callback?.({
-              success: false,
-
-              message:
-                "Message text is required",
-            });
-
-            return;
-          }
-
-          if (
-            text.length > 2000
-          ) {
-            callback?.({
-              success: false,
-
-              message:
-                "Message cannot exceed 2000 characters",
-            });
-
-            return;
-          }
-
-
-          /* =============================================
-             FIND CONVERSATION
-          ============================================= */
-
-          const conversation =
-            await Conversation.findOne(
-              {
-                _id:
-                  conversationId,
-
-                participants:
-                  userId,
-              },
-            );
-
-          if (!conversation) {
-            callback?.({
-              success: false,
-
-              message:
-                "Conversation not found",
-            });
-
-            return;
-          }
-
-
-          /* =============================================
-             FIND RECEIVER
-          ============================================= */
-
-          const receiverId =
-            conversation.participants.find(
-              (participantId) =>
-                String(
-                  participantId,
-                ) !== userId,
-            );
-
-          if (!receiverId) {
-            callback?.({
-              success: false,
-
-              message:
-                "Receiver not found",
-            });
-
-            return;
-          }
-
-          const receiverUserId =
-            String(
-              receiverId,
-            );
-
-
-          /* =============================================
-             GET SENDER NAME
-          ============================================= */
-
-          const senderName =
-            await getSenderName(
-              userId,
-            );
-
-
-          /* =============================================
-             SAVE MESSAGE
-          ============================================= */
-
-          const message =
-            await Message.create(
-              {
-                conversationId:
-                  conversation._id,
-
-                senderId:
-                  new mongoose.Types.ObjectId(
-                    userId,
-                  ),
-
-                receiverId,
-
-                text,
-
-                read: false,
-              },
-            );
-
-
-          /* =============================================
-             UPDATE CONVERSATION
-          ============================================= */
-
-          await Conversation.findByIdAndUpdate(
-            conversation._id,
-            {
-              $set: {
-                lastMessage:
-                  text,
-
-                lastMessageAt:
-                  message.createdAt,
-              },
-            },
-          );
-
-
-          /* =============================================
-             MESSAGE PAYLOAD
-          ============================================= */
-
-          const messagePayload = {
-            conversationId:
-              String(
-                conversation._id,
-              ),
-
-            message: {
-              id:
-                String(
-                  message._id,
-                ),
-
-              _id:
-                String(
-                  message._id,
-                ),
-
-              conversationId:
-                String(
-                  message.conversationId,
-                ),
-
-              senderId:
-                String(
-                  message.senderId,
-                ),
-
-              receiverId:
-                String(
-                  message.receiverId,
-                ),
-
-              text:
-                message.text,
-
-              read:
-                message.read,
-
-              createdAt:
-                message.createdAt?.toISOString(),
-
-              updatedAt:
-                message.updatedAt?.toISOString(),
-            },
-          };
-
-
-          /* =============================================
-             SEND TO SENDER
-          ============================================= */
-
-          io.to(
-            `user:${userId}`,
-          ).emit(
-            "message:new",
-            messagePayload,
-          );
-
-
-          /* =============================================
-             SEND TO RECEIVER
-          ============================================= */
-
-          io.to(
-            `user:${receiverUserId}`,
-          ).emit(
-            "message:new",
-            messagePayload,
-          );
-
-
-          /* =============================================
-             CHECK RECEIVER ONLINE
-          ============================================= */
-
-          const receiverSockets =
-            onlineUsers.get(
-              receiverUserId,
-            );
-
-          const receiverIsOnline =
-            receiverSockets &&
-            receiverSockets.size > 0;
-
-
-          /* =============================================
-             WEB PUSH
-          ============================================= */
-
-          if (
-            !receiverIsOnline
-          ) {
-            await sendPushNotificationToUser(
-              receiverUserId,
-              {
-                title:
-                  `${senderName} sent you a message`,
-
-                body:
-                  text.length > 100
-                    ? `${text.substring(
-                        0,
-                        100,
-                      )}...`
-                    : text,
-
-                senderName,
-
-                icon:
-                  "/icons/icon-192.png",
-
-                badge:
-                  "/icons/icon-192.png",
-
-                url:
-                  `/messages?profile=${userId}`,
-
-                conversationId:
-                  String(
-                    conversation._id,
-                  ),
-
-                senderId:
-                  userId,
-
-                tag:
-                  `message-${String(
-                    message._id,
-                  )}`,
-              },
-            );
-          }
-
-
-          /* =============================================
-             ACK
-          ============================================= */
-
-          callback?.({
-            success: true,
-
-            message:
-              "Message sent",
-          });
-
-
-          console.log(
-            "Message sent:",
-            {
-              conversationId:
-                String(
-                  conversation._id,
-                ),
-
-              senderId:
-                userId,
-
-              senderName,
-
-              receiverId:
-                receiverUserId,
-
-              text,
-
-              pushSent:
-                !receiverIsOnline &&
-                webPushEnabled,
-            },
-          );
-        } catch (error) {
-          console.error(
-            "message:send error:",
-            error,
-          );
-
-          callback?.({
-            success: false,
-
-            message:
-              "Unable to send message",
-          });
-        }
-      },
-    );
-
-
-    /* ===================================================
-       MESSAGE READ
-    =================================================== */
-
-    socket.on(
-      "message:read",
-      async (
-        payload,
-        callback,
-      ) => {
-        try {
-          const conversationId =
-            payload?.conversationId;
-
-
-          /* =============================================
-             VALIDATE CONVERSATION
-          ============================================= */
-
-          if (
-            !conversationId ||
-            !isValidObjectId(
-              conversationId,
-            )
-          ) {
-            callback?.({
-              success: false,
-
-              message:
-                "Invalid conversation ID",
-            });
-
-            return;
-          }
-
-
-          /* =============================================
-             VERIFY PARTICIPANT
-          ============================================= */
-
-          const conversation =
-            await Conversation.findOne(
-              {
-                _id:
-                  conversationId,
-
-                participants:
-                  userId,
-              },
-            ).lean();
-
-          if (!conversation) {
-            callback?.({
-              success: false,
-
-              message:
-                "Conversation not found",
-            });
-
-            return;
-          }
-
-
-          /* =============================================
-             FIND UNREAD MESSAGES
-          ============================================= */
-
-          const unreadMessages =
-            await Message.find(
-              {
-                conversationId,
-
-                receiverId:
-                  userId,
-
-                read: false,
-              },
-            )
-              .select(
-                "_id senderId",
-              )
-              .lean();
-
-
-          /* =============================================
-             NOTHING TO UPDATE
-          ============================================= */
-
-          if (
-            unreadMessages.length ===
-            0
-          ) {
-            callback?.({
-              success: true,
-
-              messageIds: [],
-            });
-
-            return;
-          }
-
-
-          /* =============================================
-             MESSAGE IDS
-          ============================================= */
-
-          const messageIds =
-            unreadMessages.map(
-              (message) =>
-                String(
-                  message._id,
-                ),
-            );
-
-
-          /* =============================================
-             UPDATE MONGODB
-          ============================================= */
-
-          await Message.updateMany(
-            {
-              _id: {
-                $in:
-                  unreadMessages.map(
-                    (message) =>
-                      message._id,
-                  ),
-              },
-
-              receiverId:
-                userId,
-
-              read: false,
-            },
-            {
-              $set: {
-                read: true,
-              },
-            },
-          );
-
-
-          /* =============================================
-             NOTIFY ORIGINAL SENDERS
-          ============================================= */
-
-          for (
-            const message of
-            unreadMessages
-          ) {
-            io.to(
-              `user:${String(
-                message.senderId,
-              )}`,
-            ).emit(
-              "message:read",
-              {
-                conversationId:
-                  String(
-                    conversationId,
-                  ),
-
-                messageId:
-                  String(
-                    message._id,
-                  ),
-
-                read: true,
-              },
-            );
-          }
-
-
-          /* =============================================
-             ACK
-          ============================================= */
-
-          callback?.({
-            success: true,
-
-            messageIds,
-          });
-
-
-          console.log(
-            "Messages marked as read:",
-            {
-              conversationId:
-                String(
-                  conversationId,
-                ),
-
-              readerId:
-                userId,
-
-              messageIds,
-            },
-          );
-        } catch (error) {
-          console.error(
-            "message:read error:",
-            error,
-          );
-
-          callback?.({
-            success: false,
-
-            message:
-              "Unable to mark messages as read",
-          });
-        }
-      },
-    );
-
-
-    /* ===================================================
-       DISCONNECT
-    =================================================== */
-
-    socket.on(
-      "disconnect",
-      (reason) => {
-        console.log(
-          "Socket disconnected:",
-          socket.id,
-
-          "user:",
+        io.emit("presence:update", {
           userId,
-
-          "reason:",
-          reason,
-        );
-
-
-        const userSockets =
-          onlineUsers.get(
-            userId,
-          );
-
-        if (userSockets) {
-          userSockets.delete(
-            socket.id,
-          );
-
-
-          /* =============================================
-             ONLY OFFLINE WHEN ALL
-             TABS / DEVICES DISCONNECT
-          ============================================= */
-
-          if (
-            userSockets.size ===
-            0
-          ) {
-            onlineUsers.delete(
-              userId,
-            );
-
-            io.emit(
-              "presence:update",
-              {
-                userId,
-
-                online: false,
-              },
-            );
-          }
-        }
-      },
-    );
-  },
-);
-
+          online: false,
+        });
+      }
+    }
+  });
+});
 
 /* =======================================================
    START SERVER
@@ -1655,114 +858,23 @@ async function startServer() {
   try {
     await connectDB();
 
-    httpServer.listen(
-      port,
-      hostname,
-      () => {
-        console.log("");
-
-        console.log(
-          "========================================",
-        );
-
-        console.log(
-          "Matrimonial Socket.IO Server",
-        );
-
-        console.log(
-          "========================================",
-        );
-
-        console.log(
-          `Server listening on ${hostname}:${port}`,
-        );
-
-        console.log(
-          `Health check: /health`,
-        );
-
-        console.log(
-          `Socket.IO path: /socket.io`,
-        );
-
-        console.log(
-          `Web Push: ${
-            webPushEnabled
-              ? "Enabled"
-              : "Disabled"
-          }`,
-        );
-
-        console.log(
-          "Allowed Socket Origins:",
-          allowedOrigins,
-        );
-
-        console.log(
-          "========================================",
-        );
-
-        console.log("");
-      },
-    );
+    httpServer.listen(PORT, "0.0.0.0", () => {
+      console.log("========================================");
+      console.log(`Socket.IO server listening on port ${PORT}`);
+      console.log("Socket.IO path: /socket.io");
+      console.log("Health check: /health");
+      console.log(`Web Push: ${webPushEnabled ? "Enabled" : "Disabled"}`);
+      console.log("Allowed origins:", [...allowedOrigins]);
+      console.log("========================================");
+    });
   } catch (error) {
     console.error(
-      "Failed to start Socket.IO server:",
-      error,
+      "Server startup failed:",
+      error?.message || error,
     );
 
     process.exit(1);
   }
 }
-
-
-/* =======================================================
-   GRACEFUL SHUTDOWN
-======================================================= */
-
-async function shutdown(
-  signal,
-) {
-  console.log(
-    `${signal} received. Shutting down...`,
-  );
-
-  try {
-    await mongoose.connection.close();
-
-    httpServer.close(
-      () => {
-        console.log(
-          "Socket server closed.",
-        );
-
-        process.exit(0);
-      },
-    );
-  } catch (error) {
-    console.error(
-      "Shutdown error:",
-      error,
-    );
-
-    process.exit(1);
-  }
-}
-
-
-process.on(
-  "SIGTERM",
-  () => shutdown("SIGTERM"),
-);
-
-process.on(
-  "SIGINT",
-  () => shutdown("SIGINT"),
-);
-
-
-/* =======================================================
-   START
-======================================================= */
 
 startServer();
