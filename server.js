@@ -1,20 +1,16 @@
-import { createServer } from "http";
-import { parse } from "url";
 
-import next from "next";
+import { createServer } from "http";
 import { Server } from "socket.io";
-import nextEnv from "@next/env";
 import mongoose from "mongoose";
 import { jwtVerify } from "jose";
 import webpush from "web-push";
-
-const { loadEnvConfig } = nextEnv;
+import "dotenv/config";
 
 /* =======================================================
-   LOAD ENV
+   SERVER CONFIG
 ======================================================= */
 
-loadEnvConfig(process.cwd());
+const port = Number(process.env.PORT) || 3000;
 
 /* =======================================================
    WEB PUSH
@@ -44,22 +40,6 @@ if (vapidSubject && vapidPublicKey && vapidPrivateKey) {
     "Web Push: disabled because VAPID environment variables are missing.",
   );
 }
-
-/* =======================================================
-   NEXT CONFIG
-======================================================= */
-
-const dev = process.env.NODE_ENV !== "production";
-const hostname = "localhost";
-const port = Number(process.env.PORT) || 3000;
-
-const app = next({
-  dev,
-  hostname,
-  port,
-});
-
-const handle = app.getRequestHandler();
 
 /* =======================================================
    MONGODB
@@ -94,7 +74,7 @@ const NotificationUserSchema = new mongoose.Schema(
     lastName: {
       type: String,
     },
-    // Expo push tokens for Android and iOS devices.
+
     expoPushTokens: {
       type: [String],
       default: [],
@@ -450,7 +430,7 @@ async function sendExpoPushNotification(userId, payload) {
         }
       });
 
-      // Remove tokens that Expo has confirmed are no longer registered.
+      // Remove tokens that Expo confirms are no longer registered.
       if (invalidTokens.length) {
         await NotificationUser.updateOne(
           { _id: userId },
@@ -547,22 +527,30 @@ async function sendPushNotificationToUser(userId, payload) {
 }
 
 /* =======================================================
-   NEXT SERVER
+   HTTP SERVER
 ======================================================= */
 
-await app.prepare();
+const httpServer = createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+    });
 
-const httpServer = createServer(async (req, res) => {
-  try {
-    const parsedUrl = parse(req.url, true);
+    res.end(
+      JSON.stringify({
+        success: true,
+        message: "EverMilan Socket Server is running",
+      }),
+    );
 
-    await handle(req, res, parsedUrl);
-  } catch (error) {
-    console.error("Next request error:", error);
-
-    res.statusCode = 500;
-    res.end("Internal server error");
+    return;
   }
+
+  res.writeHead(200, {
+    "Content-Type": "text/plain",
+  });
+
+  res.end("EverMilan Socket Server");
 });
 
 /* =======================================================
@@ -865,36 +853,39 @@ io.on("connection", (socket) => {
         },
       };
 
+      // Real-time message delivery remains unchanged.
       io.to(`user:${userId}`).emit("message:new", messagePayload);
       io.to(`user:${receiverUserId}`).emit("message:new", messagePayload);
 
+      /* =================================================
+         OFFLINE-ONLY PUSH NOTIFICATIONS
+      ================================================= */
 
       const receiverSockets = onlineUsers.get(receiverUserId);
 
       const receiverIsOnline = Boolean(
         receiverSockets && receiverSockets.size > 0,
       );
-      
+
       const notificationPayload = {
         title: `${senderName} sent you a message`,
-      
+
         body:
           text.length > 100
             ? `${text.substring(0, 100)}...`
             : text,
-      
+
         senderName,
         conversationId: String(conversation._id),
         senderId: userId,
       };
-      
-      // Send push notifications ONLY when recipient is offline.
+
       if (!receiverIsOnline) {
         // Android / iOS Expo Push
         void sendExpoPushNotification(receiverUserId, {
           ...notificationPayload,
         });
-      
+
         // Web Push
         await sendPushNotificationToUser(receiverUserId, {
           ...notificationPayload,
@@ -903,7 +894,7 @@ io.on("connection", (socket) => {
           url: `/messages?profile=${userId}`,
           tag: `message-${String(message._id)}`,
         });
-      
+
         console.log("Offline push notifications triggered:", {
           receiverId: receiverUserId,
           expoPushTriggered: true,
@@ -913,7 +904,7 @@ io.on("connection", (socket) => {
         console.log("Push notifications skipped: recipient is online", {
           receiverId: receiverUserId,
         });
-      }      
+      }
 
       callback?.({
         success: true,
@@ -1066,7 +1057,7 @@ io.on("connection", (socket) => {
 });
 
 /* =======================================================
-   START
+   START SERVER
 ======================================================= */
 
 async function startServer() {
@@ -1074,13 +1065,14 @@ async function startServer() {
     // Connect MongoDB before accepting socket connections.
     await connectDB();
 
-    httpServer.listen(port, hostname, () => {
+    httpServer.listen(port, "0.0.0.0", () => {
       console.log("");
       console.log("========================================");
-      console.log(`Next.js:    http://${hostname}:${port}`);
-      console.log(`Socket.IO:  http://${hostname}:${port}/socket.io`);
-      console.log(`Web Push:   ${webPushEnabled ? "Enabled" : "Disabled"}`);
-      console.log("Expo Push:  Enabled (when device tokens are registered)");
+      console.log(`Socket Server: Running on port ${port}`);
+      console.log(`Health Check:  /health`);
+      console.log(`Socket.IO:     /socket.io`);
+      console.log(`Web Push:      ${webPushEnabled ? "Enabled" : "Disabled"}`);
+      console.log("Expo Push:     Enabled (when device tokens are registered)");
       console.log("========================================");
       console.log("");
     });
