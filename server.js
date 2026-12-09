@@ -1,30 +1,15 @@
-
 import { createServer } from "http";
+import { Server } from "socket.io";
 import mongoose from "mongoose";
 import { jwtVerify } from "jose";
-import { Server } from "socket.io";
 import webpush from "web-push";
+import "dotenv/config";
 
 /* =======================================================
-   CONFIGURATION
+   SERVER CONFIG
 ======================================================= */
 
-const PORT = Number(process.env.PORT) || 10000;
-
-const allowedOrigins = new Set(
-  [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    process.env.CLIENT_URL,
-    ...(process.env.CLIENT_URLS || "")
-      .split(",")
-      .map((origin) => origin.trim()),
-  ].filter(Boolean),
-);
-
-function isAllowedOrigin(origin) {
-  return !origin || allowedOrigins.has(origin);
-}
+const port = Number(process.env.PORT) || 3000;
 
 /* =======================================================
    WEB PUSH
@@ -47,14 +32,11 @@ if (vapidSubject && vapidPublicKey && vapidPrivateKey) {
     webPushEnabled = true;
     console.log("Web Push: enabled");
   } catch (error) {
-    console.error(
-      "Web Push configuration error:",
-      error?.message || error,
-    );
+    console.error("Web Push configuration error:", error);
   }
 } else {
   console.warn(
-    "Web Push disabled: VAPID environment variables are missing.",
+    "Web Push: disabled because VAPID environment variables are missing.",
   );
 }
 
@@ -74,27 +56,46 @@ async function connectDB() {
   }
 
   await mongoose.connect(uri);
+
   console.log("MongoDB connected");
 }
 
 /* =======================================================
-   SCHEMAS AND MODELS
+   NOTIFICATION USER MODEL
 ======================================================= */
 
-const UserSchema = new mongoose.Schema(
+const NotificationUserSchema = new mongoose.Schema(
   {
-    firstName: String,
-    lastName: String,
+    firstName: {
+      type: String,
+    },
+
+    lastName: {
+      type: String,
+    },
+
+    expoPushTokens: {
+      type: [String],
+      default: [],
+    },
   },
   {
     collection: "users",
-    strict: false,
+    strict: true,
   },
 );
 
-const User =
-  mongoose.models.User ||
-  mongoose.model("User", UserSchema);
+const NotificationUser =
+  mongoose.models.NotificationUser ||
+  mongoose.model(
+    "NotificationUser",
+    NotificationUserSchema,
+    "users",
+  );
+
+/* =======================================================
+   CONVERSATION SCHEMA
+======================================================= */
 
 const ConversationSchema = new mongoose.Schema(
   {
@@ -105,6 +106,20 @@ const ConversationSchema = new mongoose.Schema(
         required: true,
       },
     ],
+
+    deletedFor: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+        default: [],
+      },
+    ],
+
+    bothDeletedAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
 
     conversationKey: {
       type: String,
@@ -120,23 +135,15 @@ const ConversationSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
-
-    deletedFor: [
-      {
-        type: mongoose.Schema.Types.ObjectId,
-        ref: "User",
-      },
-    ],
   },
   {
     timestamps: true,
-    strict: false,
   },
 );
 
-const Conversation =
-  mongoose.models.Conversation ||
-  mongoose.model("Conversation", ConversationSchema);
+/* =======================================================
+   MESSAGE SCHEMA
+======================================================= */
 
 const MessageSchema = new mongoose.Schema(
   {
@@ -173,13 +180,12 @@ const MessageSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
-    strict: false,
   },
 );
 
-const Message =
-  mongoose.models.Message ||
-  mongoose.model("Message", MessageSchema);
+/* =======================================================
+   WEB PUSH SUBSCRIPTION SCHEMA
+======================================================= */
 
 const PushSubscriptionSchema = new mongoose.Schema(
   {
@@ -209,9 +215,20 @@ const PushSubscriptionSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
-    strict: false,
   },
 );
+
+/* =======================================================
+   MODELS
+======================================================= */
+
+const Conversation =
+  mongoose.models.Conversation ||
+  mongoose.model("Conversation", ConversationSchema);
+
+const Message =
+  mongoose.models.Message ||
+  mongoose.model("Message", MessageSchema);
 
 const PushSubscription =
   mongoose.models.PushSubscription ||
@@ -224,10 +241,12 @@ const PushSubscription =
 function parseCookies(cookieHeader = "") {
   const cookies = {};
 
-  for (const part of cookieHeader.split(";")) {
+  cookieHeader.split(";").forEach((part) => {
     const index = part.indexOf("=");
 
-    if (index === -1) continue;
+    if (index === -1) {
+      return;
+    }
 
     const key = part.slice(0, index).trim();
     const value = part.slice(index + 1).trim();
@@ -237,22 +256,24 @@ function parseCookies(cookieHeader = "") {
     } catch {
       cookies[key] = value;
     }
-  }
+  });
 
   return cookies;
 }
 
 async function verifyAuthToken(token) {
-  if (!token) return null;
-
-  const secret = process.env.AUTH_SECRET;
-
-  if (!secret) {
-    console.error("AUTH_SECRET is missing");
-    return null;
-  }
-
   try {
+    if (!token) {
+      return null;
+    }
+
+    const secret = process.env.AUTH_SECRET;
+
+    if (!secret) {
+      console.error("AUTH_SECRET missing");
+      return null;
+    }
+
     const secretKey = new TextEncoder().encode(secret);
 
     const { payload } = await jwtVerify(token, secretKey, {
@@ -261,14 +282,7 @@ async function verifyAuthToken(token) {
 
     if (
       typeof payload.userId !== "string" ||
-      !mongoose.isValidObjectId(payload.userId)
-    ) {
-      return null;
-    }
-
-    if (
-      payload.tokenType !== undefined &&
-      payload.tokenType !== "socket"
+      !payload.userId
     ) {
       return null;
     }
@@ -278,7 +292,7 @@ async function verifyAuthToken(token) {
     };
   } catch (error) {
     console.error(
-      "Socket JWT verification failed:",
+      "Socket JWT error:",
       error?.message || error,
     );
 
@@ -286,26 +300,27 @@ async function verifyAuthToken(token) {
   }
 }
 
-function validObjectId(id) {
-  return (
-    typeof id === "string" &&
-    mongoose.isValidObjectId(id)
-  );
+function isValidObjectId(id) {
+  return mongoose.isValidObjectId(id);
 }
 
-function safeAck(callback, result) {
-  if (typeof callback === "function") {
-    callback(result);
-  }
-}
+/* =======================================================
+   GET SENDER NAME
+======================================================= */
 
 async function getSenderName(userId) {
   try {
-    const user = await User.findById(userId)
+    if (!mongoose.isValidObjectId(userId)) {
+      return "Someone";
+    }
+
+    const user = await NotificationUser.findById(userId)
       .select("firstName lastName")
       .lean();
 
-    if (!user) return "Someone";
+    if (!user) {
+      return "Someone";
+    }
 
     const firstName =
       typeof user.firstName === "string"
@@ -319,12 +334,128 @@ async function getSenderName(userId) {
 
     return `${firstName} ${lastName}`.trim() || "Someone";
   } catch (error) {
-    console.error(
-      "GET_SENDER_NAME_ERROR:",
-      error?.message || error,
-    );
-
+    console.error("GET_SENDER_NAME_ERROR:", error);
     return "Someone";
+  }
+}
+
+/* =======================================================
+   EXPO PUSH NOTIFICATION HELPER
+======================================================= */
+
+async function sendExpoPushNotification(userId, payload) {
+  try {
+    const user = await NotificationUser.findById(userId)
+      .select("expoPushTokens")
+      .lean();
+
+    const tokens = [
+      ...new Set(
+        (user?.expoPushTokens || []).filter(
+          (token) =>
+            typeof token === "string" &&
+            (
+              token.startsWith("ExponentPushToken[") ||
+              token.startsWith("ExpoPushToken[")
+            ),
+        ),
+      ),
+    ];
+
+    if (!tokens.length) {
+      console.log("No Expo push tokens registered:", userId);
+      return;
+    }
+
+    // Expo accepts batches of up to 100 messages.
+    for (let i = 0; i < tokens.length; i += 100) {
+      const tokenBatch = tokens.slice(i, i + 100);
+
+      const messages = tokenBatch.map((token) => ({
+        to: token,
+        sound: "default",
+        title: payload.title,
+        body: payload.body,
+        priority: "high",
+        channelId: "messages",
+
+        data: {
+          type: "new_message",
+          conversationId: payload.conversationId,
+          senderId: payload.senderId,
+          senderName: payload.senderName,
+        },
+      }));
+
+      const response = await fetch(
+        "https://exp.host/--/api/v2/push/send",
+        {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Accept-encoding": "gzip, deflate",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(messages),
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        console.error("EXPO_PUSH_HTTP_ERROR:", result);
+        continue;
+      }
+
+      const tickets = Array.isArray(result?.data)
+        ? result.data
+        : [result?.data];
+
+      const invalidTokens = [];
+
+      tickets.forEach((ticket, index) => {
+        if (ticket?.status === "error") {
+          console.error("Expo push ticket error:", {
+            token: tokenBatch[index],
+            message: ticket.message,
+            details: ticket.details,
+          });
+
+          if (
+            ticket.details?.error === "DeviceNotRegistered"
+          ) {
+            invalidTokens.push(tokenBatch[index]);
+          }
+        }
+      });
+
+      // Remove tokens that Expo confirms are no longer registered.
+      if (invalidTokens.length) {
+        await NotificationUser.updateOne(
+          { _id: userId },
+          {
+            $pull: {
+              expoPushTokens: {
+                $in: invalidTokens,
+              },
+            },
+          },
+        );
+
+        console.log(
+          "Removed unregistered Expo tokens:",
+          invalidTokens.length,
+        );
+      }
+
+      console.log("Expo push request completed:", {
+        userId,
+        sent: tokenBatch.length,
+        tickets: tickets.length,
+      });
+    }
+  } catch (error) {
+    console.error("EXPO_PUSH_SEND_ERROR:", error);
   }
 }
 
@@ -333,78 +464,81 @@ async function getSenderName(userId) {
 ======================================================= */
 
 async function sendPushNotificationToUser(userId, payload) {
-  if (!webPushEnabled) return;
+  if (!webPushEnabled) {
+    return;
+  }
 
   try {
     const subscriptions = await PushSubscription.find({
       userId: String(userId),
     }).lean();
 
-    await Promise.allSettled(
+    if (!subscriptions.length) {
+      return;
+    }
+
+    const results = await Promise.allSettled(
       subscriptions.map(async (subscription) => {
+        const pushSubscription = {
+          endpoint: subscription.endpoint,
+          keys: {
+            p256dh: subscription.keys.p256dh,
+            auth: subscription.keys.auth,
+          },
+        };
+
         try {
           await webpush.sendNotification(
-            {
-              endpoint: subscription.endpoint,
-              keys: {
-                p256dh: subscription.keys.p256dh,
-                auth: subscription.keys.auth,
-              },
-            },
+            pushSubscription,
             JSON.stringify(payload),
             {
-              TTL: 3600,
+              TTL: 60 * 60,
               urgency: "high",
             },
           );
         } catch (error) {
-          if (
-            error?.statusCode === 404 ||
-            error?.statusCode === 410
-          ) {
+          const statusCode = error?.statusCode;
+
+          if (statusCode === 404 || statusCode === 410) {
             await PushSubscription.deleteOne({
               _id: subscription._id,
             });
-          } else {
-            console.error(
-              "Push send failed:",
-              error?.message || error,
+
+            console.log(
+              "Removed expired push subscription:",
+              subscription.endpoint,
             );
           }
+
+          throw error;
         }
       }),
     );
+
+    for (const result of results) {
+      if (result.status === "rejected") {
+        console.error("Push send failed:", result.reason);
+      }
+    }
   } catch (error) {
-    console.error(
-      "WEB_PUSH_SEND_ERROR:",
-      error?.message || error,
-    );
+    console.error("WEB_PUSH_SEND_ERROR:", error);
   }
 }
 
 /* =======================================================
-   HTTP SERVER AND HEALTH CHECK
+   HTTP SERVER
 ======================================================= */
 
 const httpServer = createServer((req, res) => {
-  const pathname = new URL(
-    req.url || "/",
-    "http://localhost",
-  ).pathname;
-
-  if (req.method === "GET" && pathname === "/health") {
-    const healthy = mongoose.connection.readyState === 1;
-
-    res.writeHead(healthy ? 200 : 503, {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
+  if (req.url === "/health") {
+    res.writeHead(200, {
+      "Content-Type": "application/json",
     });
 
     res.end(
       JSON.stringify({
-        success: healthy,
-        service: "matrimoni-socket",
-        database: healthy ? "connected" : "disconnected",
+        success: true,
+        message: "EverMilan Socket Server is running",
       }),
     );
 
@@ -412,53 +546,50 @@ const httpServer = createServer((req, res) => {
   }
 
   res.writeHead(200, {
-    "Content-Type": "text/plain; charset=utf-8",
+    "Content-Type": "text/plain",
   });
 
-  res.end("Matrimonial Socket.IO server is running");
+  res.end("EverMilan Socket Server");
 });
 
 /* =======================================================
-   SOCKET.IO SERVER
+   SOCKET.IO
 ======================================================= */
 
 const io = new Server(httpServer, {
   path: "/socket.io",
 
   cors: {
-    origin(origin, callback) {
-      if (isAllowedOrigin(origin)) {
-        callback(null, true);
-      } else {
-        console.warn("Socket CORS rejected origin:", origin);
-        callback(new Error("Origin not allowed by Socket.IO CORS"));
-      }
-    },
-
+    origin: [
+      "https://evermilan.vercel.app",
+      "http://localhost:3000",
+      "http://127.0.0.1:3000",
+    ],
     credentials: true,
   },
 
   transports: ["websocket", "polling"],
+
   pingTimeout: 20000,
   pingInterval: 25000,
 });
 
 /* =======================================================
-   SOCKET AUTHENTICATION
+   SOCKET AUTH
 ======================================================= */
 
 io.use(async (socket, next) => {
   try {
     const socketToken = socket.handshake.auth?.token;
 
-    const cookies = parseCookies(
-      socket.handshake.headers.cookie || "",
-    );
-
+    const cookieHeader = socket.handshake.headers.cookie || "";
+    const cookies = parseCookies(cookieHeader);
     const cookieToken = cookies.matrimonial_session;
+
     const token = socketToken || cookieToken;
 
     if (!token) {
+      console.error("Socket: authentication token missing");
       return next(new Error("Unauthorized"));
     }
 
@@ -473,7 +604,7 @@ io.use(async (socket, next) => {
     next();
   } catch (error) {
     console.error(
-      "Socket authentication error:",
+      "Socket authentication failed:",
       error?.message || error,
     );
 
@@ -488,29 +619,80 @@ io.use(async (socket, next) => {
 const onlineUsers = new Map();
 
 /* =======================================================
-   SOCKET EVENTS
+   SOCKET CONNECTION
 ======================================================= */
 
 io.on("connection", (socket) => {
   const userId = String(socket.userId);
 
-  console.log(
-    "Socket connected:",
-    socket.id,
-    "user:",
-    userId,
-  );
+  console.log("Socket connected:", socket.id, "user:", userId);
 
   if (!onlineUsers.has(userId)) {
     onlineUsers.set(userId, new Set());
   }
 
   onlineUsers.get(userId).add(socket.id);
+
   socket.join(`user:${userId}`);
 
   io.emit("presence:update", {
     userId,
     online: true,
+  });
+
+  /* =====================================================
+     REGISTER EXPO PUSH TOKEN
+  ===================================================== */
+
+  socket.on("push-token:register", async (payload, callback) => {
+    try {
+      const token = payload?.token;
+
+      if (
+        typeof token !== "string" ||
+        !(
+          token.startsWith("ExponentPushToken[") ||
+          token.startsWith("ExpoPushToken[")
+        )
+      ) {
+        callback?.({
+          success: false,
+          message: "Invalid Expo push token",
+        });
+        return;
+      }
+
+      if (!isValidObjectId(userId)) {
+        callback?.({
+          success: false,
+          message: "Invalid user",
+        });
+        return;
+      }
+
+      await NotificationUser.updateOne(
+        { _id: userId },
+        {
+          $addToSet: {
+            expoPushTokens: token,
+          },
+        },
+      );
+
+      callback?.({
+        success: true,
+        message: "Push token registered",
+      });
+
+      console.log("Expo push token registered:", userId);
+    } catch (error) {
+      console.error("PUSH_TOKEN_REGISTER_ERROR:", error);
+
+      callback?.({
+        success: false,
+        message: "Unable to register push token",
+      });
+    }
   });
 
   /* =====================================================
@@ -521,7 +703,12 @@ io.on("connection", (socket) => {
     try {
       const conversationId = payload?.conversationId;
 
-      if (!validObjectId(conversationId)) return;
+      if (
+        !conversationId ||
+        !isValidObjectId(conversationId)
+      ) {
+        return;
+      }
 
       const conversation = await Conversation.findOne({
         _id: conversationId,
@@ -539,11 +726,12 @@ io.on("connection", (socket) => {
       }
 
       socket.join(`conversation:${conversationId}`);
-    } catch (error) {
-      console.error(
-        "conversation:join error:",
-        error?.message || error,
+
+      console.log(
+        `User ${userId} joined conversation ${conversationId}`,
       );
+    } catch (error) {
+      console.error("conversation:join error:", error);
     }
   });
 
@@ -551,26 +739,14 @@ io.on("connection", (socket) => {
      LEAVE CONVERSATION
   ===================================================== */
 
-  socket.on("conversation:leave", async (payload) => {
-    try {
-      const conversationId = payload?.conversationId;
+  socket.on("conversation:leave", (payload) => {
+    const conversationId = payload?.conversationId;
 
-      if (!validObjectId(conversationId)) return;
-
-      const conversation = await Conversation.exists({
-        _id: conversationId,
-        participants: userId,
-      });
-
-      if (conversation) {
-        socket.leave(`conversation:${conversationId}`);
-      }
-    } catch (error) {
-      console.error(
-        "conversation:leave error:",
-        error?.message || error,
-      );
+    if (!conversationId) {
+      return;
     }
+
+    socket.leave(`conversation:${conversationId}`);
   });
 
   /* =====================================================
@@ -586,23 +762,27 @@ io.on("connection", (socket) => {
           ? payload.text.trim()
           : "";
 
-      if (!validObjectId(conversationId)) {
-        safeAck(callback, {
+      if (!conversationId || !isValidObjectId(conversationId)) {
+        callback?.({
           success: false,
           message: "Invalid conversation ID",
         });
-
         return;
       }
 
-      if (!text || text.length > 2000) {
-        safeAck(callback, {
+      if (!text) {
+        callback?.({
           success: false,
-          message: text
-            ? "Message cannot exceed 2000 characters"
-            : "Message text is required",
+          message: "Message text is required",
         });
+        return;
+      }
 
+      if (text.length > 2000) {
+        callback?.({
+          success: false,
+          message: "Message cannot exceed 2000 characters",
+        });
         return;
       }
 
@@ -612,11 +792,10 @@ io.on("connection", (socket) => {
       });
 
       if (!conversation) {
-        safeAck(callback, {
+        callback?.({
           success: false,
           message: "Conversation not found",
         });
-
         return;
       }
 
@@ -625,11 +804,10 @@ io.on("connection", (socket) => {
       );
 
       if (!receiverId) {
-        safeAck(callback, {
+        callback?.({
           success: false,
           message: "Receiver not found",
         });
-
         return;
       }
 
@@ -644,15 +822,19 @@ io.on("connection", (socket) => {
         read: false,
       });
 
-      await Conversation.findByIdAndUpdate(
-        conversation._id,
-        {
-          $set: {
-            lastMessage: text,
-            lastMessageAt: message.createdAt,
+      await Conversation.findByIdAndUpdate(conversation._id, {
+        $pull: {
+          deletedFor: {
+            $in: [userId, receiverUserId],
           },
         },
-      );
+
+        $set: {
+          lastMessage: text,
+          lastMessageAt: message.createdAt,
+          bothDeletedAt: null,
+        },
+      });
 
       const messagePayload = {
         conversationId: String(conversation._id),
@@ -670,58 +852,77 @@ io.on("connection", (socket) => {
         },
       };
 
-      io.to(`user:${userId}`).emit(
-        "message:new",
-        messagePayload,
-      );
+      // Real-time message delivery remains unchanged.
+      io.to(`user:${userId}`).emit("message:new", messagePayload);
+      io.to(`user:${receiverUserId}`).emit("message:new", messagePayload);
 
-      io.to(`user:${receiverUserId}`).emit(
-        "message:new",
-        messagePayload,
-      );
+      /* =================================================
+         OFFLINE-ONLY PUSH NOTIFICATIONS
+      ================================================= */
 
       const receiverSockets = onlineUsers.get(receiverUserId);
-      const receiverIsOnline = Boolean(receiverSockets?.size);
+
+      const receiverIsOnline = Boolean(
+        receiverSockets && receiverSockets.size > 0,
+      );
+
+      const notificationPayload = {
+        title: `${senderName} sent you a message`,
+
+        body:
+          text.length > 100
+            ? `${text.substring(0, 100)}...`
+            : text,
+
+        senderName,
+        conversationId: String(conversation._id),
+        senderId: userId,
+      };
 
       if (!receiverIsOnline) {
+        // Android / iOS Expo Push
+        void sendExpoPushNotification(receiverUserId, {
+          ...notificationPayload,
+        });
+
+        // Web Push
         await sendPushNotificationToUser(receiverUserId, {
-          title: `${senderName} sent you a message`,
-
-          body:
-            text.length > 100
-              ? `${text.slice(0, 100)}...`
-              : text,
-
-          senderName,
+          ...notificationPayload,
           icon: "/icons/icon-192.png",
           badge: "/icons/icon-192.png",
-          url: `/messages?profile=${encodeURIComponent(userId)}`,
-          conversationId: String(conversation._id),
-          senderId: userId,
+          url: `/messages?profile=${userId}`,
           tag: `message-${String(message._id)}`,
+        });
+
+        console.log("Offline push notifications triggered:", {
+          receiverId: receiverUserId,
+          expoPushTriggered: true,
+          webPushEnabled,
+        });
+      } else {
+        console.log("Push notifications skipped: recipient is online", {
+          receiverId: receiverUserId,
         });
       }
 
-      safeAck(callback, {
+      callback?.({
         success: true,
         message: "Message sent",
-        messageId: String(message._id),
       });
 
       console.log("Message sent:", {
         conversationId: String(conversation._id),
         senderId: userId,
+        senderName,
         receiverId: receiverUserId,
-        pushEnabled: webPushEnabled,
-        receiverOnline: receiverIsOnline,
+        receiverIsOnline,
+        expoPushTriggered: !receiverIsOnline,
+        webPushTriggered: !receiverIsOnline && webPushEnabled,
       });
     } catch (error) {
-      console.error(
-        "message:send error:",
-        error?.message || error,
-      );
+      console.error("message:send error:", error);
 
-      safeAck(callback, {
+      callback?.({
         success: false,
         message: "Unable to send message",
       });
@@ -729,19 +930,18 @@ io.on("connection", (socket) => {
   });
 
   /* =====================================================
-     MESSAGE READ RECEIPTS
+     MESSAGE READ
   ===================================================== */
 
   socket.on("message:read", async (payload, callback) => {
     try {
       const conversationId = payload?.conversationId;
 
-      if (!validObjectId(conversationId)) {
-        safeAck(callback, {
+      if (!conversationId || !isValidObjectId(conversationId)) {
+        callback?.({
           success: false,
           message: "Invalid conversation ID",
         });
-
         return;
       }
 
@@ -751,11 +951,10 @@ io.on("connection", (socket) => {
       }).lean();
 
       if (!conversation) {
-        safeAck(callback, {
+        callback?.({
           success: false,
           message: "Conversation not found",
         });
-
         return;
       }
 
@@ -768,26 +967,29 @@ io.on("connection", (socket) => {
         .lean();
 
       if (!unreadMessages.length) {
-        safeAck(callback, {
+        callback?.({
           success: true,
           messageIds: [],
         });
-
         return;
       }
 
-      const unreadIds = unreadMessages.map(
-        (message) => message._id,
+      const messageIds = unreadMessages.map((message) =>
+        String(message._id),
       );
 
       await Message.updateMany(
         {
-          _id: { $in: unreadIds },
+          _id: {
+            $in: unreadMessages.map((message) => message._id),
+          },
           receiverId: userId,
           read: false,
         },
         {
-          $set: { read: true },
+          $set: {
+            read: true,
+          },
         },
       );
 
@@ -802,17 +1004,20 @@ io.on("connection", (socket) => {
         );
       }
 
-      safeAck(callback, {
+      callback?.({
         success: true,
-        messageIds: unreadIds.map(String),
+        messageIds,
+      });
+
+      console.log("Messages marked as read:", {
+        conversationId: String(conversationId),
+        readerId: userId,
+        messageIds,
       });
     } catch (error) {
-      console.error(
-        "message:read error:",
-        error?.message || error,
-      );
+      console.error("message:read error:", error);
 
-      safeAck(callback, {
+      callback?.({
         success: false,
         message: "Unable to mark messages as read",
       });
@@ -820,7 +1025,7 @@ io.on("connection", (socket) => {
   });
 
   /* =====================================================
-     DISCONNECT AND PRESENCE
+     DISCONNECT
   ===================================================== */
 
   socket.on("disconnect", (reason) => {
@@ -856,23 +1061,22 @@ io.on("connection", (socket) => {
 
 async function startServer() {
   try {
+    // Connect MongoDB before accepting socket connections.
     await connectDB();
 
-    httpServer.listen(PORT, "0.0.0.0", () => {
+    httpServer.listen(port, "0.0.0.0", () => {
+      console.log("");
       console.log("========================================");
-      console.log(`Socket.IO server listening on port ${PORT}`);
-      console.log("Socket.IO path: /socket.io");
-      console.log("Health check: /health");
-      console.log(`Web Push: ${webPushEnabled ? "Enabled" : "Disabled"}`);
-      console.log("Allowed origins:", [...allowedOrigins]);
+      console.log(`Socket Server: Running on port ${port}`);
+      console.log(`Health Check:  /health`);
+      console.log(`Socket.IO:     /socket.io`);
+      console.log(`Web Push:      ${webPushEnabled ? "Enabled" : "Disabled"}`);
+      console.log("Expo Push:     Enabled (when device tokens are registered)");
       console.log("========================================");
+      console.log("");
     });
   } catch (error) {
-    console.error(
-      "Server startup failed:",
-      error?.message || error,
-    );
-
+    console.error("Server startup failed:", error);
     process.exit(1);
   }
 }
